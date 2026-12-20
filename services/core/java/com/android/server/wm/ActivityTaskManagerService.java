@@ -1440,7 +1440,7 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
                 // Change the realCallingUid to the calling activity's uid.
                 // In ActivityStarter, when caller is set, the callingUid and callingPid are
                 // ignored. So now both callingUid and realCallingUid is set to the caller app.
-                final int res = getActivityStartController()
+                final ActivityStarter starter = getActivityStartController()
                         .obtainStarter(intent, "startNextMatchingActivity")
                         .setCaller(r.app.getThread())
                         .setResolvedType(r.resolvedType)
@@ -1449,13 +1449,23 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
                         .setResultWho(resultWho)
                         .setRequestCode(requestCode)
                         .setCallingPid(-1)
-                        .setCallingUid(r.launchedFromUid)
-                        .setCallingPackage(r.launchedFromPackage)
-                        .setCallingFeatureId(r.launchedFromFeatureId)
                         .setRealCallingPid(origCallingPid)
                         .setRealCallingUid(origCallingUid)
-                        .setActivityOptions(options)
-                        .execute();
+                        .setActivityOptions(options);
+                // Restrict identity forwarding to prevent caller ID spoofing (b/471797575).
+                // Only propagate the original caller's identity if the intermediary shares the same
+                // app ID or is a core system component (SYSTEM_UID).
+                final int intermediaryUid = r.getUid();
+                if (!UserHandle.isSameApp(intermediaryUid, r.launchedFromUid)
+                        && UserHandle.getAppId(intermediaryUid) != Process.SYSTEM_UID) {
+                    starter.setCallingUid(intermediaryUid)
+                            .setCallingPackage(r.packageName);
+                } else {
+                    starter.setCallingUid(r.launchedFromUid)
+                            .setCallingPackage(r.launchedFromPackage)
+                            .setCallingFeatureId(r.launchedFromFeatureId);
+                }
+                final int res = starter.execute();
                 r.finishing = wasFinishing;
                 return res == ActivityManager.START_SUCCESS;
             } finally {
@@ -2234,9 +2244,15 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
                 SafeActivityOptions.abort(options);
                 return;
             }
-            ActivityOptions realOptions = options != null
-                    ? options.getOptions(mTaskSupervisor)
-                    : null;
+            ActivityOptions realOptions = null;
+            if (options != null) {
+                // Check permissions for all activities in the task to ensure the options is
+                // legitimate.
+                task.forAllActivities((r) -> {
+                    options.getOptions(r);
+                });
+                realOptions = options.getOptions(mTaskSupervisor);
+            }
             mTaskSupervisor.findTaskToMoveToFront(task, flags, realOptions, "moveTaskToFront",
                     false /* forceNonResizable */);
         } finally {
@@ -2569,6 +2585,20 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
     public void stopSystemLockTaskMode() throws RemoteException {
         enforceTaskPermission("stopSystemLockTaskMode");
         stopLockTaskModeInternal(null, true /* isSystemCaller */);
+    }
+
+    @Override
+    public void rebuildSystemLockTaskPinnedMode() {
+        enforceTaskPermission("rebuildSystemLockTaskPinnedMode");
+        // This makes inner call to look as if it was initiated by system.
+        final long ident = Binder.clearCallingIdentity();
+        try {
+            synchronized (mGlobalLock) {
+                getLockTaskController().rebuildSystemLockTaskPinnedMode();
+            }
+        } finally {
+            Binder.restoreCallingIdentity(ident);
+        }
     }
 
     void startLockTaskMode(@Nullable Task task, boolean isSystemCaller) {
@@ -5264,6 +5294,15 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
     @HotPath(caller = HotPath.START_SERVICE)
     boolean hasActiveVisibleWindow(int uid) {
         if (mVisibleActivityProcessTracker.hasVisibleActivity(uid)) {
+            return true;
+        }
+        return mActiveUids.hasNonAppVisibleWindow(uid);
+    }
+
+    /** Similar to {@link #hasActiveVisibleWindow(int)}, but only considers non pinned app
+     * windows */
+    boolean hasActiveVisibleNotPinnedWindow(int uid) {
+        if (mVisibleActivityProcessTracker.hasVisibleNotPinnedActivity(uid)) {
             return true;
         }
         return mActiveUids.hasNonAppVisibleWindow(uid);
